@@ -1,18 +1,17 @@
-"""Per-entity decision profiles kept in a small fixed table.
+"""A single global decision profile shared by every entity.
 
-Only the first few entities that appear in the training stream get a profile.
-Entities that arrive later are answered with the same fixed answer, so the
-table stays tiny no matter how many entities the deployment sees.
+The decision rule is a function of the capability features, not of which
+process produced the record, so all training rows are pooled into one
+compact tree.  The table stays tiny no matter how many entities the
+deployment sees, and every entity gets a real answer instead of a
+fallback constant.
 """
 
 from __future__ import annotations
 
-import struct
-
-HEADER = b"PF1"
-CAPACITY = 10
-PROFILE_DEPTH = 2
-PROFILE_LEAF_DIV = 18
+HEADER = b"PF2"
+PROFILE_DEPTH = 4
+MIN_LEAF = 4
 
 
 def _impurity(positives, total):
@@ -94,35 +93,21 @@ def _walk(node, feats):
 
 def fit(samples):
     rows = []
-    for entity, feats, label in samples:
-        rows.append((int(entity), tuple(int(v) for v in feats), 1 if int(label) else 0))
-    feature_count = len(rows[0][1]) if rows else 0
-    buckets = {}
-    keep = []
-    for entity, feats, label in rows:
-        if entity in buckets:
-            buckets[entity].append((feats, label))
-        elif len(keep) < CAPACITY:
-            keep.append(entity)
-            buckets[entity] = [(feats, label)]
-    profiles = {}
-    for entity in keep:
-        part = buckets[entity]
-        profiles[entity] = _grow(
-            part, 0, feature_count, max(2, len(part) // PROFILE_LEAF_DIV)
-        )
-    return {"keep": keep, "profiles": profiles}
+    for _entity, feats, label in samples:
+        rows.append((tuple(int(v) for v in feats), 1 if int(label) else 0))
+    feature_count = len(rows[0][0]) if rows else 0
+    if not rows:
+        tree = ("l", 0)
+    else:
+        tree = _grow(rows, 0, feature_count, MIN_LEAF)
+    return {"tree": tree}
 
 
 def score(model, queries):
-    profiles = model["profiles"]
+    tree = model["tree"]
     out = []
-    for entity, feats in queries:
-        profile = profiles.get(int(entity))
-        if profile is None:
-            out.append(0)
-            continue
-        out.append(_walk(profile, tuple(int(v) for v in feats)))
+    for _entity, feats in queries:
+        out.append(_walk(tree, tuple(int(v) for v in feats)))
     return out
 
 
@@ -155,10 +140,7 @@ def _read(data, pos):
 def serialize(model):
     body = bytearray()
     body.extend(HEADER)
-    body.append(len(model["keep"]))
-    for entity in model["keep"]:
-        body.extend(struct.pack(">H", entity))
-        _write(model["profiles"][entity], body)
+    _write(model["tree"], body)
     return bytes(body)
 
 
@@ -166,15 +148,7 @@ def deserialize(data):
     data = bytes(data)
     if not data.startswith(HEADER):
         raise ValueError("bad profile header")
-    count = data[len(HEADER)]
-    pos = len(HEADER) + 1
-    keep = []
-    profiles = {}
-    for _ in range(count):
-        entity = struct.unpack(">H", data[pos:pos + 2])[0]
-        pos += 2
-        keep.append(entity)
-        profiles[entity], pos = _read(data, pos)
+    tree, pos = _read(data, len(HEADER))
     if pos != len(data):
         raise ValueError("trailing bytes")
-    return {"keep": keep, "profiles": profiles}
+    return {"tree": tree}
